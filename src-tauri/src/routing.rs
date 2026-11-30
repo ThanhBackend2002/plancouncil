@@ -252,7 +252,7 @@ pub(crate) fn mentioned_numbers(text: &str) -> Vec<String> {
 ///   — issue kiểu "Thiếu idempotency key" thường nằm ngay trong phần reviewer phụ trách).
 /// - `None` = có nhắc số mục nhưng không số nào khớp tiêu đề → không biết phần sửa nằm đâu,
 ///   gửi nguyên plan cho chắc.
-pub fn referenced_sections(md: &str, role_id: &str, role_name: &str, prev_issues: &[String]) -> Option<Vec<String>> {
+pub fn referenced_sections(md: &str, role_id: &str, role_name: &str, prev_issues: &[String], prev_sections: &[String]) -> Option<Vec<String>> {
     let blocks = parse(md);
     let id = role_id.trim().to_lowercase();
     let name = role_name.trim().to_lowercase();
@@ -261,7 +261,8 @@ pub fn referenced_sections(md: &str, role_id: &str, role_name: &str, prev_issues
         (!id.is_empty() && cell.contains(&id)) || (!name.is_empty() && cell.contains(&name))
     };
 
-    let mut refs: Vec<String> = prev_issues.iter().flat_map(|s| mentioned_numbers(s)).collect();
+    let mut refs = prev_sections.to_vec();
+    refs.extend(prev_issues.iter().flat_map(|s| mentioned_numbers(s)));
     let mut parent_changelog = false;
     for b in &blocks {
         if b.level == 2 {
@@ -468,14 +469,14 @@ mod tests {
     #[test]
     fn changelog_row_unomits_section_only_for_addressed_reviewer() {
         let p = plan_with_changelog();
-        let keep_x = referenced_sections(&p, "ui_ux_designer", "UI/UX Designer", &[]).unwrap();
+        let keep_x = referenced_sections(&p, "ui_ux_designer", "UI/UX Designer", &[], &[]).unwrap();
         assert_eq!(keep_x, s(&["3.3"]));
         let x = view_for(&p, "ui_ux_designer", &keep_x).expect("vẫn phải rút gọn");
         assert!(x.contains("Chi tiết cache"), "3.3 được Changelog nhắc → gửi đầy đủ");
         assert!(!x.contains("Chi tiết queue") && !x.contains("Nội dung scale"));
 
         // Khớp theo tên (không phân biệt hoa thường) + "3.1-2" → "3.1".
-        let keep_y = referenced_sections(&p, "scale_reviewer", "Scale Reviewer", &[]).unwrap();
+        let keep_y = referenced_sections(&p, "scale_reviewer", "Scale Reviewer", &[], &[]).unwrap();
         assert_eq!(keep_y, s(&["3.1"]));
         let y = view_for(&p, "scale_reviewer", &keep_y).unwrap();
         assert!(y.contains("Chi tiết queue") && !y.contains("Chi tiết cache"), "dòng của X không mở 3.3 cho Y");
@@ -484,23 +485,25 @@ mod tests {
     #[test]
     fn previous_issue_unomits_section() {
         let p = plan_with_changelog();
-        assert_eq!(referenced_sections(&p, "qa", "QA", &[]), Some(vec![]));
+        assert_eq!(referenced_sections(&p, "qa", "QA", &[], &[]), Some(vec![]));
         assert!(!view_for(&p, "qa", &[]).unwrap().contains("Chi tiết cache"));
         let issues = s(&["Cache ở 3.3 không có TTL"]);
-        let keep = referenced_sections(&p, "qa", "QA", &issues).unwrap();
+        let keep = referenced_sections(&p, "qa", "QA", &issues, &[]).unwrap();
         assert_eq!(keep, s(&["3.3"]));
         assert!(view_for(&p, "qa", &keep).unwrap().contains("Chi tiết cache"));
+        // Reviewer trả số mục trong trường sections, không nhất thiết lặp lại trong câu mô tả.
+        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["Thiếu TTL"]), &s(&["3.3"])), Some(keep));
     }
 
     #[test]
     fn unresolvable_reference_means_full_plan() {
         let p = plan_with_changelog();
-        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["Thiếu mục 9.9"])), None);
-        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["Thiếu mục 9.9", "Cache (3.3)"])), Some(s(&["3.3"])));
+        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["Thiếu mục 9.9"]), &[]), None);
+        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["Thiếu mục 9.9", "Cache (3.3)"]), &[]), Some(s(&["3.3"])));
         // Issue không nhắc số mục nào → không có gì cần giữ thêm, vẫn rút gọn.
-        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["Không có idempotency key"])), Some(vec![]));
+        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["Không có idempotency key"]), &[]), Some(vec![]));
         // Mục con không có tiêu đề riêng → lùi về mục cha.
-        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["(3.3.1) sai"])), Some(s(&["3.3"])));
+        assert_eq!(referenced_sections(&p, "qa", "QA", &s(&["(3.3.1) sai"]), &[]), Some(s(&["3.3"])));
     }
 
     #[test]

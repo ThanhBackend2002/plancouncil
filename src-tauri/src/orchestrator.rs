@@ -1242,7 +1242,8 @@ impl Council {
         let opts = self.prompt_opts();
         let mut reviewers: Vec<&RoleDef> = spec.reviewers.clone();
         let mut invites_left = if self.cfg.meeting.dynamic_membership { self.cfg.meeting.max_invites } else { 0 };
-        let mut invited: HashSet<String> = HashSet::new();
+        // Giữ lời mời (người mời, câu hỏi) đến khi chuyên gia thực sự review thành công.
+        let mut invitations: HashMap<String, (String, String)> = HashMap::new();
         let mut reviewed_once: HashSet<String> = HashSet::new();
 
         // Phiên chạy lại: cuộc họp chính bắt đầu từ plan đã có (bỏ nghiên cứu + bản nháp).
@@ -1340,8 +1341,8 @@ impl Council {
                     invites_left -= 1;
                 }
                 reviewers.push(role);
-                invited.insert(role_id.clone());
                 self.change_membership(spec.scope, role, "invited", &by, &reason, round);
+                invitations.insert(role_id, (by, reason));
             }
             if reviewers.is_empty() {
                 // Mọi reviewer đã rời cuộc họp → không còn ai phản đối.
@@ -1352,14 +1353,18 @@ impl Council {
 
             // ── 2. Review (song song; giữ nguyên APPROVE khi phần phụ trách không đổi) ──
             let plan = out.plans.last().cloned().expect("có ít nhất 1 plan");
-            let available = if invites_left > 0 { self.available_experts(spec.author, &reviewers) } else { vec![] };
+            let available = if invites_left > 0 && round < spec.max_rounds && reviewers.len() < crate::config::MAX_REVIEWERS {
+                self.available_experts(spec.author, &reviewers)
+            } else {
+                vec![]
+            };
             // 2a. Ai giữ nguyên APPROVE (không gọi model), ai cần review.
             let fps: Vec<u64> = reviewers.iter().map(|r| routing::fingerprint(&plan.markdown, &r.id)).collect();
             let carried_reviews: Vec<Option<Review>> = reviewers
                 .iter()
                 .zip(&fps)
                 .map(|(r, fp)| {
-                    let prev = previous.get(&r.id).filter(|p| p.verdict == Verdict::Approve);
+                    let prev = previous.get(&r.id).filter(|p| p.verdict == Verdict::Approve && !invitations.contains_key(&r.id));
                     prev.filter(|_| opts.routing && last_fp.get(&r.id) == Some(fp)).map(carried)
                 })
                 .collect();
@@ -1383,7 +1388,7 @@ impl Council {
                     let rc = prompts::ReviewCtx {
                         round,
                         first_review: !reviewed_once.contains(&r.id),
-                        invited: invited.contains(&r.id),
+                        invitation: invitations.get(&r.id).map(|(by, reason)| (by.as_str(), reason.as_str())),
                         routed: false,
                         final_round: round > 1 && round == spec.max_rounds,
                         available: &available,
@@ -1440,6 +1445,7 @@ impl Council {
                 match res {
                     Ok((review, fp, was_carried)) => {
                         reviewed_once.insert(r.id.clone());
+                        invitations.remove(&r.id);
                         last_fp.insert(r.id.clone(), fp);
                         if was_carried {
                             // Không gọi model: tiết kiệm ≈ cả prompt review (plan + hướng dẫn).
@@ -2006,9 +2012,10 @@ impl Council {
         // Review theo section: chỉ gửi phần được gắn tag cho reviewer này (+ phần dùng chung).
         // Mục được issue vòng trước / dòng Changelog gửi reviewer nhắc tới → gửi đầy đủ để kiểm chứng;
         // không xác định được mục nào → gửi nguyên plan.
-        let routed_view = if opts.routing {
-            let prev_issues = previous.map(|p| p.critical_issues.as_slice()).unwrap_or(&[]);
-            routing::referenced_sections(&plan.markdown, &reviewer.id, &reviewer.name, prev_issues)
+        // Khi vừa nhận lời mời, câu hỏi có thể nằm ngoài các mục đã gắn tag từ trước.
+        let routed_view = if opts.routing && rc.invitation.is_none() {
+            let (issues, sections) = previous.map(|p| (p.critical_issues.as_slice(), p.sections.as_slice())).unwrap_or_default();
+            routing::referenced_sections(&plan.markdown, &reviewer.id, &reviewer.name, issues, sections)
                 .and_then(|keep| routing::view_for(&plan.markdown, &reviewer.id, &keep))
         } else {
             None
@@ -2018,7 +2025,7 @@ impl Council {
             estimate_tokens(plan.markdown.len().saturating_sub(v.len()))
         });
         let view = routed_view.as_deref().unwrap_or(&plan.markdown);
-        let strict = opts.strict_first_round && round == 1 && !rc.invited;
+        let strict = opts.strict_first_round && round == 1 && rc.invitation.is_none();
         let messages = self.decorate(
             prompts::reviewer_messages(reviewer, &spec.author.name, &spec.ctx, &rc, &opts, request, plan.version, view, previous),
             notes.as_deref(),
@@ -2544,11 +2551,27 @@ mod tests {
                     .to_string(),
                 );
             }
+            let text = all_text(body);
+            if is_author(body) && (text.contains("Write plan v2") || text.contains("Write plan v3")) {
+                let v = if text.contains("Write plan v2") { 2 } else { 3 };
+                if v == 3 {
+                    assert!(text.contains("Rollback phải hoàn tất trước khi đổi schema"), "chủ trì phải nhận được câu trả lời của DBA");
+                }
+                return completion(&tagged_plan(v, "Migration").replace("frontend_dev", "dba"));
+            }
             if is_reviewer(body, "Database Engineer") {
                 d2.fetch_add(1, Ordering::SeqCst);
                 assert!(!sys.contains("ROUND 1 POLICY (mandatory)"), "người được mời không bị ép REJECT");
+                assert!(text.contains("NỘI DUNG B Migration"), "phải thấy nội dung mục 4 dù tag dành cho backend");
+                if plan_version_of(body) == 2 {
+                    assert!(text.contains("<invitation>") && text.contains("\"from\":\"scale_reviewer\"") && text.contains("Cần DBA đánh giá migration"));
+                    return completion(&json!({"verdict":"REJECT", "summary_bubble":"Rollback phải hoàn tất trước khi đổi schema", "critical_issues":["Không có rollback"], "sections":["4"]}).to_string());
+                }
+                assert!(!text.contains("<invitation>") && !sys.contains("<available_experts>"));
+                assert!(text.contains("\"sections\":[\"4\"]"));
                 return completion(&approve());
             }
+            assert!(!text.contains("<invitation>"), "lời mời không gửi cho reviewer khác");
             base(body)
         });
         let (rec, _) = run_with(
@@ -2561,7 +2584,7 @@ mod tests {
         )
         .await;
         assert_eq!(rec.status, SessionStatus::Converged, "{:?}", rec.error);
-        assert_eq!(dba_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dba_calls.load(Ordering::SeqCst), 2);
         let inv: Vec<_> = rec.membership.iter().filter(|m| m.action == "invited").collect();
         assert_eq!(inv.len(), 1, "giới hạn max_invites = 1 → CFO không được mời");
         assert_eq!((inv[0].agent.as_str(), inv[0].by.as_str()), ("dba", "scale_reviewer"));
